@@ -1,127 +1,269 @@
+//#include <stdlib.h>
+#include <sys/types.h>
+#include <libgte.h>
 #include <libetc.h>
 #include <libgpu.h>
-#include <libgte.h>
-#include <stdlib.h>
+#include "inline_n.h"
+#include "globals.h"
+#include "display.h"
+#include "joypad.h"
+#include "camera.h"
 
-#define ARRAY_SIZE(a) (sizeof(a) / sizeof(*(a)))
+///////////////////////////////////////////////////////////////////////////////
+// Vertices and face indices
+///////////////////////////////////////////////////////////////////////////////
+typedef struct Cube {
+  SVECTOR rotation;
+  VECTOR position;
+  VECTOR scale;
+  VECTOR vel;
+  VECTOR acc;
+  SVECTOR vertices[8];
+  short faces[24];
+} Cube;
 
-#define OTSIZE 4096
-#define SCREEN_Z 512
-#define CUBESIZE 196
+typedef struct Floor {
+  SVECTOR rotation;
+  VECTOR position;
+  VECTOR scale;
+  SVECTOR vertices[4];
+  short faces[6];
+} Floor;
 
-typedef struct DB {
-    DRAWENV draw;
-    DISPENV disp;
-    u_long ot[OTSIZE];
-    POLY_F4 s[6];
-} DB;
+///////////////////////////////////////////////////////////////////////////////
+// Declarations and global variables
+///////////////////////////////////////////////////////////////////////////////
+POLY_G4 *polyg4;
+POLY_F3 *polyf3;
 
-static SVECTOR cube_vertices[] = {
-    {-CUBESIZE / 2, -CUBESIZE / 2, -CUBESIZE / 2, 0}, {CUBESIZE / 2, -CUBESIZE / 2, -CUBESIZE / 2, 0},
-    {CUBESIZE / 2, CUBESIZE / 2, -CUBESIZE / 2, 0},   {-CUBESIZE / 2, CUBESIZE / 2, -CUBESIZE / 2, 0},
-    {-CUBESIZE / 2, -CUBESIZE / 2, CUBESIZE / 2, 0},  {CUBESIZE / 2, -CUBESIZE / 2, CUBESIZE / 2, 0},
-    {CUBESIZE / 2, CUBESIZE / 2, CUBESIZE / 2, 0},    {-CUBESIZE / 2, CUBESIZE / 2, CUBESIZE / 2, 0},
+MATRIX worldmat = {0};
+MATRIX viewmat = {0};
+
+Camera camera;
+
+Cube cube = {
+  {0, 0, 0},
+  {0, -400, 1800},
+  {ONE, ONE, ONE},
+  {0, 0, 0},
+  {0, 1, 0},
+  {
+    { -128, -128, -128 },
+    {  128, -128, -128 },
+    {  128, -128,  128 },
+    { -128, -128,  128 },
+    { -128,  128, -128 },
+    {  128,  128, -128 },
+    {  128,  128,  128 },
+    { -128,  128,  128 },
+  },
+  {
+    3, 2, 0, 1,
+    0, 1, 4, 5,
+    4, 5, 7, 6,
+    1, 2, 5, 6,
+    2, 3, 6, 7,
+    3, 0, 7, 4,
+  }
 };
 
-static int cube_indices[] = {
-    0, 1, 2, 3, 1, 5, 6, 2, 5, 4, 7, 6, 4, 0, 3, 7, 4, 5, 1, 0, 6, 7, 3, 2,
+Floor floor1 = {
+  {0, 0, 0},
+  {0, 450, 1800},
+  {ONE, ONE, ONE},
+  {
+    {-900, 0, -900},
+    {-900, 0,  900},
+    { 900, 0, -900},
+    { 900, 0,  900},
+  },
+  {
+    0, 1, 2,
+    1, 3, 2,
+  }
 };
 
-static void init_cube(DB *db, CVECTOR *col) {
-    size_t i;
+///////////////////////////////////////////////////////////////////////////////
+// Setup function that is called once at the beginning of the execution
+///////////////////////////////////////////////////////////////////////////////
+void Setup(void) {
+  // Setup the display environment
+  ScreenInit();
 
-    for (i = 0; i < ARRAY_SIZE(db->s); ++i) {
-        SetPolyF4(&db->s[i]);
-        setRGB0(&db->s[i], col[i].r, col[i].g, col[i].b);
-    }
+  // Initializes the joypad
+  JoyPadInit();
+
+  // Reset next primitive pointer to the start of the primitive buffer
+  ResetNextPrim(GetCurrBuff());
+
+  // Initializes the camera object
+  camera.position.vx = 500;
+  camera.position.vy = -1000;
+  camera.position.vz = -1500;
+  camera.lookat = (MATRIX){0};
 }
 
-static void add_cube(u_long *ot, POLY_F4 *s, MATRIX *transform) {
-    long p, otz, flg;
-    int nclip;
-    size_t i;
+///////////////////////////////////////////////////////////////////////////////
+// Setup function that is called once at the beginning of the execution
+///////////////////////////////////////////////////////////////////////////////
+void Update(void) {
+  int i, nclip;
+  long otz, p, flg;
+  u_long pad;
 
-    SetRotMatrix(transform);
-    SetTransMatrix(transform);
+  // Empty the Ordering Table
+  EmptyOT(GetCurrBuff());
 
-    for (i = 0; i < ARRAY_SIZE(cube_indices); i += 4, ++s) {
-        nclip = RotAverageNclip4(&cube_vertices[cube_indices[i + 0]], &cube_vertices[cube_indices[i + 1]],
-                                 &cube_vertices[cube_indices[i + 2]], &cube_vertices[cube_indices[i + 3]],
-                                 (long *)&s->x0, (long *)&s->x1, (long *)&s->x3, (long *)&s->x2, &p, &otz, &flg);
+  // Update the state of the controller
+  JoyPadUpdate();
 
-        if (nclip <= 0) continue;
+  if (JoyPadCheck(PAD1_LEFT)) {
+    camera.position.vx -= 50;
+  }
+  if (JoyPadCheck(PAD1_RIGHT)) {
+    camera.position.vx += 50;
+  }
+  if (JoyPadCheck(PAD1_UP)) {
+    camera.position.vy -= 50;
+  }
+  if (JoyPadCheck(PAD1_DOWN)) {
+    camera.position.vy += 50;
+  }
+  if (JoyPadCheck(PAD1_CROSS)) {
+    camera.position.vz += 50;
+  }
+  if (JoyPadCheck(PAD1_CIRCLE)) {
+    camera.position.vz -= 50;
+  }
 
-        if ((otz > 0) && (otz < OTSIZE)) AddPrim(&ot[otz], s);
+  // Update the cube velocity based on its acceleration
+  cube.vel.vx += cube.acc.vx;
+  cube.vel.vy += cube.acc.vy;
+  cube.vel.vz += cube.acc.vz;
+
+  // Update the cube position based on its velocity
+  cube.position.vx += (cube.vel.vx) >> 1;
+  cube.position.vy += (cube.vel.vy) >> 1;
+  cube.position.vz += (cube.vel.vz) >> 1;
+
+  // Check "collision" with the floor
+  if (cube.position.vy + 200 > floor1.position.vy) {
+    cube.vel.vy *= -1;
+  }
+
+  // Compute the camera Lookat matrix for this frame
+  LookAt(&camera, &camera.position, &cube.position, &(VECTOR){0, -ONE, 0});
+
+  /////////////////////
+  // Draw the Cube
+  /////////////////////
+  RotMatrix(&cube.rotation, &worldmat);
+  TransMatrix(&worldmat, &cube.position);
+  ScaleMatrix(&worldmat, &cube.scale);
+
+  // Create the View Matrix combining the world matrix & lookat matrix
+  CompMatrixLV(&camera.lookat, &worldmat, &viewmat);
+
+  SetRotMatrix(&viewmat);
+  SetTransMatrix(&viewmat);
+
+  for (i = 0; i < 24; i += 4) {
+    polyg4 = (POLY_G4*) GetNextPrim();
+    setPolyG4(polyg4);
+    setRGB0(polyg4, 255, 0, 255);
+    setRGB1(polyg4, 255, 255, 0);
+    setRGB2(polyg4, 0, 255, 255);
+    setRGB3(polyg4, 0, 255, 0);
+
+    // Loading the first 3 vertices (the GTE can only perform a max. of 3 vectors at a time)
+    gte_ldv0(&cube.vertices[cube.faces[i + 0]]);
+    gte_ldv1(&cube.vertices[cube.faces[i + 1]]);
+    gte_ldv2(&cube.vertices[cube.faces[i + 2]]);
+
+    gte_rtpt();
+
+    gte_nclip();
+    gte_stopz(&nclip);
+
+    if (nclip >= 0) {
+      // Store/save the transformed projected coord of the first vertex
+      gte_stsxy0(&polyg4->x0);
+
+      // Load the last 4th vertex
+      gte_ldv0(&cube.vertices[cube.faces[i + 3]]);
+
+      // Project & transform the remaining 4th vertex
+      gte_rtps();
+
+      // Store the transformed last vertices
+      gte_stsxy3(&polyg4->x1, &polyg4->x2, &polyg4->x3);
+
+      gte_avsz4();
+      gte_stotz(&otz);
+
+      if ((otz > 0) && (otz < OT_LEN)) {
+        addPrim(GetOTAt(GetCurrBuff(), otz), polyg4);
+        IncrementNextPrim(sizeof(POLY_G4));
+      }
     }
+  }
+
+  /////////////////////
+  // Draw the Floor
+  /////////////////////
+  RotMatrix(&floor1.rotation, &worldmat);
+  TransMatrix(&worldmat, &floor1.position);
+  ScaleMatrix(&worldmat, &floor1.scale);
+
+  // Create the View Matrix combining the world matrix & lookat matrix
+  CompMatrixLV(&camera.lookat, &worldmat, &viewmat);
+
+  SetRotMatrix(&viewmat);
+  SetTransMatrix(&viewmat);
+
+  for (i = 0; i < 6; i += 3) {
+    polyf3 = (POLY_F3*) GetNextPrim();
+    setPolyF3(polyf3);
+    setRGB0(polyf3, 255, 255, 0);
+
+    gte_ldv0(&floor1.vertices[floor1.faces[i + 0]]);
+    gte_ldv1(&floor1.vertices[floor1.faces[i + 1]]);
+    gte_ldv2(&floor1.vertices[floor1.faces[i + 2]]);
+
+    gte_rtpt();
+
+    gte_nclip();
+    gte_stopz(&nclip);
+
+    if (nclip >= 0) {
+      gte_stsxy3(&polyf3->x0, &polyf3->x1, &polyf3->x2);
+
+      gte_avsz3();
+      gte_stotz(&otz);
+
+      if ((otz > 0) && (otz < OT_LEN)) {
+        addPrim(GetOTAt(GetCurrBuff(), otz), polyf3);
+        IncrementNextPrim(sizeof(POLY_F3));
+      }
+    }
+  }
 }
 
+///////////////////////////////////////////////////////////////////////////////
+// Render function that invokes the draw of the current frame
+///////////////////////////////////////////////////////////////////////////////
+void Render(void) {
+  DisplayFrame();
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Main function
+///////////////////////////////////////////////////////////////////////////////
 int main(void) {
-    DB db[2];
-    DB *cdb;
-    SVECTOR rotation = {0};
-    VECTOR translation = {0, 0, (SCREEN_Z * 3) / 2, 0};
-    MATRIX transform;
-    CVECTOR col[6];
-    size_t i;
-
-    ResetGraph(0);
-    InitGeom();
-
-    SetGraphDebug(0);
-
-    FntLoad(960, 256);
-    SetDumpFnt(FntOpen(32, 32, 320, 64, 0, 512));
-
-    SetGeomOffset(320, 240);
-    SetGeomScreen(SCREEN_Z);
-
-    SetDefDrawEnv(&db[0].draw, 0, 0, 640, 480);
-    SetDefDrawEnv(&db[1].draw, 0, 0, 640, 480);
-    SetDefDispEnv(&db[0].disp, 0, 0, 640, 480);
-    SetDefDispEnv(&db[1].disp, 0, 0, 640, 480);
-
-    srand(0);
-
-    for (i = 0; i < ARRAY_SIZE(col); ++i) {
-        col[i].r = rand();
-        col[i].g = rand();
-        col[i].b = rand();
-    }
-
-    init_cube(&db[0], col);
-    init_cube(&db[1], col);
-
-    SetDispMask(1);
-
-    PutDrawEnv(&db[0].draw);
-    PutDispEnv(&db[0].disp);
-
-    while (1) {
-        cdb = (cdb == &db[0]) ? &db[1] : &db[0];
-
-        rotation.vy += 16;
-        rotation.vz += 16;
-
-        RotMatrix(&rotation, &transform);
-        TransMatrix(&transform, &translation);
-
-        ClearOTagR(cdb->ot, OTSIZE);
-
-        FntPrint("Code compiled using Psy-Q libraries\n\n");
-        FntPrint("converted by psyq-obj-parser\n\n");
-        FntPrint("PCSX-Redux project\n\n");
-        FntPrint("https://bit.ly/pcsx-redux");
-
-        add_cube(cdb->ot, cdb->s, &transform);
-
-        DrawSync(0);
-        VSync(0);
-
-        ClearImage(&cdb->draw.clip, 60, 120, 120);
-
-        DrawOTag(&cdb->ot[OTSIZE - 1]);
-        FntFlush(-1);
-    }
-
-    return 0;
+  Setup();
+  while (1) {
+    Update();
+    Render();
+  }
+  return 0;
 }
